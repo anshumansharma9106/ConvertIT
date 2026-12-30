@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutEvent, ShortcutState};
 
-use crate::{events, settings, window, AppState};
+use crate::{events, logging, settings, window, AppState};
 
 /// State of the global shortcut, sent to the frontend.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,6 +25,48 @@ pub struct ShortcutTriggered {
     pub display: String,
 }
 
+/// The operating system shortcut list, as used by the backend.
+/// Abstracted so the replace and rollback logic can be tested without Windows.
+pub trait Registry {
+    /// Remove every shortcut registration of this app.
+    fn unregister_all(&self) -> Result<(), String>;
+    /// Register one canonical accelerator.
+    fn register(&self, accelerator: &str) -> Result<(), String>;
+}
+
+/// Real registry backed by the Tauri global-shortcut plugin.
+struct TauriRegistry<'a> {
+    app: &'a AppHandle,
+}
+
+impl Registry for TauriRegistry<'_> {
+    fn unregister_all(&self) -> Result<(), String> {
+        self.app
+            .global_shortcut()
+            .unregister_all()
+            .map_err(|error| error.to_string())
+    }
+
+    fn register(&self, accelerator: &str) -> Result<(), String> {
+        let shortcut = accelerator.parse::<Shortcut>().map_err(|error| {
+            logging::warn(&format!(
+                "shortcut parse error for \"{accelerator}\": {error:?}"
+            ));
+            format!("The shortcut \"{}\" is not valid.", format_display(accelerator))
+        })?;
+
+        self.app
+            .global_shortcut()
+            .on_shortcut(shortcut, on_shortcut_pressed)
+            .map_err(|error| {
+                logging::warn(&format!("shortcut registration error: {error}"));
+                format!(
+                    "Windows did not accept this shortcut. Another application may already use it. ({error})"
+                )
+            })
+    }
+}
+
 /// Register the stored shortcut at startup. Never fails: errors are reported in the state.
 pub fn register_initial(app: &AppHandle, stored: &str) -> ShortcutInfo {
     let (accelerator, display) = match canonicalize(stored).or_else(|_| canonicalize(settings::DEFAULT_SHORTCUT)) {
@@ -40,7 +82,8 @@ pub fn register_initial(app: &AppHandle, stored: &str) -> ShortcutInfo {
         }
     };
 
-    match register(app, &accelerator) {
+    let registry = TauriRegistry { app };
+    match registry.register(&accelerator) {
         Ok(()) => ShortcutInfo {
             accelerator,
             display,
@@ -48,7 +91,9 @@ pub fn register_initial(app: &AppHandle, stored: &str) -> ShortcutInfo {
             error: None,
         },
         Err(error) => {
-            eprintln!("[convertit] could not register the shortcut at startup: {error}");
+            logging::error(&format!(
+                "could not register the shortcut at startup: {error}"
+            ));
             ShortcutInfo {
                 accelerator,
                 display,
@@ -68,6 +113,15 @@ pub fn apply(
     current: &ShortcutInfo,
     requested: &str,
 ) -> Result<ShortcutInfo, String> {
+    let registry = TauriRegistry { app };
+    apply_with(&registry, current, requested)
+}
+
+fn apply_with<R: Registry>(
+    registry: &R,
+    current: &ShortcutInfo,
+    requested: &str,
+) -> Result<ShortcutInfo, String> {
     let (accelerator, display) = canonicalize(requested)?;
 
     // Same shortcut already active: do not register it again.
@@ -76,11 +130,11 @@ pub fn apply(
     }
 
     // Remove every existing registration of this app before adding the new one.
-    if let Err(error) = app.global_shortcut().unregister_all() {
-        eprintln!("[convertit] could not clear the old shortcut: {error}");
+    if let Err(error) = registry.unregister_all() {
+        logging::warn(&format!("could not clear the old shortcut: {error}"));
     }
 
-    match register(app, &accelerator) {
+    match registry.register(&accelerator) {
         Ok(()) => Ok(ShortcutInfo {
             accelerator,
             display,
@@ -89,8 +143,10 @@ pub fn apply(
         }),
         Err(error) => {
             if current.registered {
-                if let Err(restore_error) = register(app, &current.accelerator) {
-                    eprintln!("[convertit] could not restore the previous shortcut: {restore_error}");
+                if let Err(restore_error) = registry.register(&current.accelerator) {
+                    logging::error(&format!(
+                        "could not restore the previous shortcut: {restore_error}"
+                    ));
                 }
             }
             Err(error)
@@ -98,20 +154,27 @@ pub fn apply(
     }
 }
 
-fn register(app: &AppHandle, accelerator: &str) -> Result<(), String> {
-    let shortcut = accelerator.parse::<Shortcut>().map_err(|error| {
-        eprintln!("[convertit] shortcut parse error for \"{accelerator}\": {error:?}");
-        format!("The shortcut \"{}\" is not valid.", format_display(accelerator))
-    })?;
+/// Undo a shortcut change after the settings could not be saved.
+///
+/// Always clear the new shortcut first. Then restore the previous shortcut when it
+/// was registered before. When it was not registered, leave the list empty.
+pub fn rollback_after_save_failure<R: Registry>(registry: &R, current: &ShortcutInfo) {
+    if let Err(error) = registry.unregister_all() {
+        logging::warn(&format!("could not clear the new shortcut: {error}"));
+    }
+    if current.registered {
+        if let Err(error) = registry.register(&current.accelerator) {
+            logging::error(&format!(
+                "could not restore the previous shortcut: {error}"
+            ));
+        }
+    }
+}
 
-    app.global_shortcut()
-        .on_shortcut(shortcut, on_shortcut_pressed)
-        .map_err(|error| {
-            eprintln!("[convertit] shortcut registration error: {error}");
-            format!(
-                "Windows did not accept this shortcut. Another application may already use it. ({error})"
-            )
-        })
+/// Undo a shortcut change on the real operating system shortcut list.
+pub fn rollback(app: &AppHandle, current: &ShortcutInfo) {
+    let registry = TauriRegistry { app };
+    rollback_after_save_failure(&registry, current);
 }
 
 /// Runs on every press and release of the registered shortcut, from any application.
@@ -121,7 +184,7 @@ fn on_shortcut_pressed(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEve
     }
 
     if let Err(error) = window::show_test_window(app) {
-        eprintln!("[convertit] could not open the test window: {error}");
+        logging::error(&format!("could not open the test window: {error}"));
     }
 
     let display = app
@@ -130,7 +193,9 @@ fn on_shortcut_pressed(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEve
         .lock()
         .map(|info| info.display.clone())
         .unwrap_or_default();
-    let _ = app.emit(events::SHORTCUT_TRIGGERED, ShortcutTriggered { display });
+    if let Err(error) = app.emit(events::SHORTCUT_TRIGGERED, ShortcutTriggered { display }) {
+        logging::warn(&format!("could not send the shortcut-triggered event: {error}"));
+    }
 }
 
 /// Validate and normalize an accelerator.
@@ -320,6 +385,7 @@ fn key_label(key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
 
     #[test]
     fn default_shortcut_is_canonical() {
@@ -341,6 +407,25 @@ mod tests {
     }
 
     #[test]
+    fn modifiers_are_put_in_a_fixed_order() {
+        assert_eq!(
+            canonicalize("Shift+Alt+Super+Control+K").unwrap(),
+            ("Control+Super+Alt+Shift+KeyK".to_string(), "Ctrl + Win + Alt + Shift + K".to_string())
+        );
+        assert_eq!(canonicalize("Meta+Option+Esc").unwrap().0, "Super+Alt+Escape");
+        assert_eq!(canonicalize("Ctrl+Esc").unwrap().1, "Ctrl + Esc");
+    }
+
+    #[test]
+    fn symbols_and_function_keys_are_accepted() {
+        assert_eq!(canonicalize("Ctrl+\\").unwrap().0, "Control+Backslash");
+        assert_eq!(canonicalize("Alt+F1").unwrap().0, "Alt+F1");
+        assert_eq!(canonicalize("Alt+F24").unwrap().0, "Alt+F24");
+        assert_eq!(canonicalize("Ctrl+pgup").unwrap().0, "Control+PageUp");
+        assert_eq!(canonicalize("Ctrl+ArrowLeft").unwrap().1, "Ctrl + Left");
+    }
+
+    #[test]
     fn invalid_shortcuts_are_rejected() {
         assert!(canonicalize("").is_err());
         assert!(canonicalize("Ctrl+Shift").is_err()); // no key
@@ -348,5 +433,202 @@ mod tests {
         assert!(canonicalize("Shift+K").is_err()); // Shift alone is too weak
         assert!(canonicalize("Ctrl+K+J").is_err()); // two keys
         assert!(canonicalize("Ctrl+Numpad0").is_err()); // unsupported key
+        assert!(canonicalize("Ctrl+F0").is_err()); // out of range
+        assert!(canonicalize("Ctrl+F25").is_err()); // out of range
+        assert!(canonicalize("Ctrl+Spacebar").is_ok());
+        assert!(canonicalize("Ctrl+Escape").is_ok());
+    }
+
+    /// In-memory shortcut list that records calls and can fail selected registers.
+    struct FakeRegistry {
+        calls: RefCell<Vec<String>>,
+        registered: RefCell<Vec<String>>,
+        fail_register: RefCell<Vec<String>>,
+        fail_unregister_all: Cell<bool>,
+    }
+
+    impl FakeRegistry {
+        fn new() -> Self {
+            Self {
+                calls: RefCell::new(Vec::new()),
+                registered: RefCell::new(Vec::new()),
+                fail_register: RefCell::new(Vec::new()),
+                fail_unregister_all: Cell::new(false),
+            }
+        }
+
+        fn with_registered(accelerator: &str) -> Self {
+            let registry = Self::new();
+            registry.registered.borrow_mut().push(accelerator.to_string());
+            registry
+        }
+
+        fn fail_register(&self, accelerator: &str) {
+            self.fail_register.borrow_mut().push(accelerator.to_string());
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.borrow().clone()
+        }
+
+        fn registered(&self) -> Vec<String> {
+            self.registered.borrow().clone()
+        }
+    }
+
+    impl Registry for FakeRegistry {
+        fn unregister_all(&self) -> Result<(), String> {
+            self.calls.borrow_mut().push("unregister_all".to_string());
+            if self.fail_unregister_all.get() {
+                return Err("clear failed".to_string());
+            }
+            self.registered.borrow_mut().clear();
+            Ok(())
+        }
+
+        fn register(&self, accelerator: &str) -> Result<(), String> {
+            self.calls.borrow_mut().push(format!("register:{accelerator}"));
+            if self.fail_register.borrow().iter().any(|item| item == accelerator) {
+                return Err(format!("register failed: {accelerator}"));
+            }
+            self.registered.borrow_mut().push(accelerator.to_string());
+            Ok(())
+        }
+    }
+
+    fn info(accelerator: &str, registered: bool) -> ShortcutInfo {
+        let (accelerator, display) = canonicalize(accelerator).unwrap();
+        ShortcutInfo {
+            accelerator,
+            display,
+            registered,
+            error: if registered {
+                None
+            } else {
+                Some("not active".to_string())
+            },
+        }
+    }
+
+    const OLD: &str = "Control+Super+Alt+Space";
+    const NEW: &str = "Control+Shift+KeyK";
+
+    #[test]
+    fn apply_registers_the_new_shortcut_after_clearing_the_old_one() {
+        let registry = FakeRegistry::with_registered(OLD);
+        let current = info(OLD, true);
+
+        let updated = apply_with(&registry, &current, "ctrl+shift+k").unwrap();
+
+        assert_eq!(updated.accelerator, NEW);
+        assert_eq!(updated.display, "Ctrl + Shift + K");
+        assert!(updated.registered);
+        assert_eq!(registry.registered(), vec![NEW.to_string()]);
+        assert_eq!(
+            registry.calls(),
+            vec!["unregister_all".to_string(), format!("register:{NEW}")]
+        );
+    }
+
+    #[test]
+    fn apply_skips_a_shortcut_that_is_already_active() {
+        let registry = FakeRegistry::with_registered(OLD);
+        let current = info(OLD, true);
+
+        let result = apply_with(&registry, &current, "Ctrl+Win+Alt+Space").unwrap();
+
+        assert_eq!(result.accelerator, OLD);
+        assert!(registry.calls().is_empty());
+        assert_eq!(registry.registered(), vec![OLD.to_string()]);
+    }
+
+    #[test]
+    fn apply_retries_when_the_same_shortcut_was_not_registered() {
+        let registry = FakeRegistry::new();
+        let current = info(OLD, false);
+
+        let result = apply_with(&registry, &current, OLD).unwrap();
+
+        assert!(result.registered);
+        assert_eq!(registry.registered(), vec![OLD.to_string()]);
+    }
+
+    #[test]
+    fn apply_restores_the_previous_shortcut_when_the_new_one_fails() {
+        let registry = FakeRegistry::with_registered(OLD);
+        registry.fail_register(NEW);
+        let current = info(OLD, true);
+
+        let result = apply_with(&registry, &current, NEW);
+
+        assert!(result.is_err());
+        assert_eq!(registry.registered(), vec![OLD.to_string()]);
+        assert_eq!(
+            registry.calls(),
+            vec![
+                "unregister_all".to_string(),
+                format!("register:{NEW}"),
+                format!("register:{OLD}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_leaves_the_shortcut_list_empty_when_the_previous_one_was_not_registered() {
+        let registry = FakeRegistry::new();
+        registry.fail_register(NEW);
+        let current = info(OLD, false);
+
+        let result = apply_with(&registry, &current, NEW);
+
+        assert!(result.is_err());
+        assert!(registry.registered().is_empty());
+    }
+
+    #[test]
+    fn apply_still_registers_when_clearing_the_old_list_fails() {
+        let registry = FakeRegistry::new();
+        registry.fail_unregister_all.set(true);
+        let current = info(OLD, false);
+
+        let result = apply_with(&registry, &current, NEW).unwrap();
+
+        assert_eq!(result.accelerator, NEW);
+        assert_eq!(registry.registered(), vec![NEW.to_string()]);
+    }
+
+    #[test]
+    fn apply_rejects_an_invalid_shortcut_without_touching_the_registry() {
+        let registry = FakeRegistry::with_registered(OLD);
+        let current = info(OLD, true);
+
+        assert!(apply_with(&registry, &current, "Ctrl+Shift").is_err());
+        assert!(registry.calls().is_empty());
+        assert_eq!(registry.registered(), vec![OLD.to_string()]);
+    }
+
+    #[test]
+    fn rollback_restores_a_previous_shortcut_that_was_registered() {
+        let registry = FakeRegistry::with_registered(NEW);
+        let current = info(OLD, true);
+
+        rollback_after_save_failure(&registry, &current);
+
+        assert_eq!(registry.registered(), vec![OLD.to_string()]);
+        assert_eq!(
+            registry.calls(),
+            vec!["unregister_all".to_string(), format!("register:{OLD}")]
+        );
+    }
+
+    #[test]
+    fn rollback_clears_the_new_shortcut_when_the_previous_one_was_not_registered() {
+        let registry = FakeRegistry::with_registered(NEW);
+        let current = info(OLD, false);
+
+        rollback_after_save_failure(&registry, &current);
+
+        assert!(registry.registered().is_empty());
+        assert_eq!(registry.calls(), vec!["unregister_all".to_string()]);
     }
 }

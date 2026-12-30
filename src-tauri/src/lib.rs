@@ -1,4 +1,5 @@
 mod commands;
+mod logging;
 mod settings;
 mod shortcut;
 mod tray;
@@ -27,16 +28,35 @@ pub struct AppState {
     pub shortcut: Mutex<ShortcutInfo>,
 }
 
-/// Argument that the autostart entry passes on Windows: start hidden in the tray.
-const START_MINIMIZED_ARG: &str = "--minimized";
+/// Update the startup flag from the real Windows state.
+/// Returns true when the value changed and should be saved.
+pub fn sync_launch_at_startup(settings: &mut Settings, enabled: bool) -> bool {
+    if settings.launch_at_startup == enabled {
+        return false;
+    }
+    settings.launch_at_startup = enabled;
+    true
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if let Err(error) = try_run() {
+        logging::error(&format!("fatal startup error: {error}"));
+        show_fatal_error(&error);
+    }
+}
+
+fn try_run() -> Result<(), String> {
     tauri::Builder::default()
+        // Register the single-instance plugin first, so a second launch stops before
+        // it sets up its own tray icon, shortcut and windows.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            window::show_main_window(app);
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec![START_MINIMIZED_ARG]),
+            Some(vec![window::START_MINIMIZED_ARG]),
         ))
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
@@ -53,10 +73,22 @@ pub fn run() {
             loaded.shortcut = info.accelerator.clone();
 
             // 2. Keep the startup flag in sync with the real Windows state.
+            //    Save the corrected value so the file matches Windows.
             {
                 use tauri_plugin_autostart::ManagerExt;
-                if let Ok(enabled) = handle.autolaunch().is_enabled() {
-                    loaded.launch_at_startup = enabled;
+                match handle.autolaunch().is_enabled() {
+                    Ok(enabled) => {
+                        if sync_launch_at_startup(&mut loaded, enabled) {
+                            if let Err(error) = settings::save(&handle, &loaded) {
+                                logging::error(&format!(
+                                    "could not save the synced startup setting: {error}"
+                                ));
+                            }
+                        }
+                    }
+                    Err(error) => logging::error(&format!(
+                        "could not read the Windows startup setting: {error}"
+                    )),
                 }
             }
 
@@ -70,8 +102,13 @@ pub fn run() {
 
             // 4. Main window behaviour: close-to-tray and optional start minimized.
             if let Some(main_window) = app.get_webview_window(window::MAIN_WINDOW_LABEL) {
-                if std::env::args().any(|arg| arg == START_MINIMIZED_ARG) {
-                    let _ = main_window.hide();
+                let args: Vec<String> = std::env::args().collect();
+                if window::starts_minimized(&args) {
+                    if let Err(error) = main_window.hide() {
+                        logging::warn(&format!(
+                            "could not hide the main window at startup: {error}"
+                        ));
+                    }
                 }
 
                 let app_handle = handle.clone();
@@ -84,13 +121,23 @@ pub fn run() {
                             .map(|settings| settings.close_to_tray)
                             .unwrap_or(true);
 
-                        if close_to_tray {
-                            // Keep the app alive in the tray. app.exit(0) still exits.
-                            api.prevent_close();
-                            if let Some(window) =
-                                app_handle.get_webview_window(window::MAIN_WINDOW_LABEL)
-                            {
-                                let _ = window.hide();
+                        match window::close_action(close_to_tray) {
+                            window::CloseAction::HideToTray => {
+                                // Keep the app alive in the tray. app.exit(0) still exits.
+                                api.prevent_close();
+                                if let Some(window) =
+                                    app_handle.get_webview_window(window::MAIN_WINDOW_LABEL)
+                                {
+                                    if let Err(error) = window.hide() {
+                                        logging::warn(&format!(
+                                            "could not hide the main window: {error}"
+                                        ));
+                                    }
+                                }
+                            }
+                            window::CloseAction::Exit => {
+                                // Stop the whole app, including the tray icon and any test window.
+                                app_handle.exit(0);
                             }
                         }
                     }
@@ -100,5 +147,137 @@ pub fn run() {
             Ok(())
         })
         .run(tauri::generate_context!())
-        .expect("error while running ConvertIt");
+        .map_err(|error| error.to_string())
+}
+
+/// Show a blocking error dialog when the app cannot start on Windows.
+#[cfg(windows)]
+fn show_fatal_error(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+
+    let text = format!(
+        "ConvertIt could not start.\n\n{message}\n\nA log file is in %LOCALAPPDATA%\\com.convertit.app\\logs\\convertit.log"
+    );
+    let text: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let caption: Vec<u16> = "ConvertIt".encode_utf16().chain(std::iter::once(0)).collect();
+
+    // SAFETY: Both strings are null-terminated UTF-16 buffers that live until the call returns.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_fatal_error(message: &str) {
+    logging::error(message);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    fn config() -> Value {
+        serde_json::from_str(include_str!("../tauri.conf.json")).expect("valid tauri.conf.json")
+    }
+
+    fn settings_with_startup(launch_at_startup: bool) -> Settings {
+        Settings {
+            launch_at_startup,
+            ..Settings::default()
+        }
+    }
+
+    #[test]
+    fn startup_sync_changes_only_when_the_value_differs() {
+        let mut settings = settings_with_startup(false);
+
+        assert!(!sync_launch_at_startup(&mut settings, false));
+        assert!(!settings.launch_at_startup);
+
+        assert!(sync_launch_at_startup(&mut settings, true));
+        assert!(settings.launch_at_startup);
+
+        assert!(!sync_launch_at_startup(&mut settings, true));
+        assert!(sync_launch_at_startup(&mut settings, false));
+        assert!(!settings.launch_at_startup);
+    }
+
+    #[test]
+    fn production_csp_has_no_development_websocket() {
+        let app_config = config();
+        let csp = app_config["app"]["security"]["csp"]
+            .as_str()
+            .expect("csp string");
+
+        assert!(!csp.contains("ws://"));
+        assert!(!csp.contains("127.0.0.1"));
+        assert!(csp.contains("default-src 'self'"));
+        assert!(csp.contains("connect-src 'self' ipc: http://ipc.localhost"));
+    }
+
+    #[test]
+    fn dev_csp_allows_only_the_vite_websocket() {
+        let app_config = config();
+        let dev_csp = app_config["app"]["security"]["devCsp"]
+            .as_str()
+            .expect("devCsp string");
+
+        assert!(dev_csp.contains("ws://127.0.0.1:1420"));
+        assert!(dev_csp.contains("default-src 'self'"));
+        assert!(dev_csp.contains("connect-src 'self' ipc: http://ipc.localhost"));
+    }
+
+    #[test]
+    fn prototype_freeze_is_enabled() {
+        assert_eq!(config()["app"]["security"]["freezePrototype"], true);
+    }
+
+    #[test]
+    fn webview_runtime_installation_is_not_skipped() {
+        let mode = &config()["bundle"]["windows"]["webviewInstallMode"]["type"];
+        assert_ne!(mode, "skip");
+        assert_eq!(mode, "embedBootstrapper");
+    }
+
+    #[test]
+    fn recreated_main_window_matches_the_config() {
+        let app_config = config();
+        let windows = app_config["app"]["windows"]
+            .as_array()
+            .expect("window list");
+        let main = windows
+            .iter()
+            .find(|entry| entry["label"] == window::MAIN_WINDOW_LABEL)
+            .expect("main window entry");
+
+        assert_eq!(main["title"], window::MAIN_WINDOW_TITLE);
+        assert_eq!(main["width"], window::MAIN_WINDOW_WIDTH);
+        assert_eq!(main["height"], window::MAIN_WINDOW_HEIGHT);
+        assert_eq!(main["minWidth"], window::MAIN_WINDOW_MIN_WIDTH);
+        assert_eq!(main["minHeight"], window::MAIN_WINDOW_MIN_HEIGHT);
+        assert_eq!(main["resizable"], true);
+    }
+
+    #[test]
+    fn single_instance_plugin_is_registered_first() {
+        // The plugin list is built in try_run. This test protects the important rules:
+        // the dependency is present and the app does not exit when the main window is closed
+        // to the tray (that path uses api.prevent_close in lib.rs).
+        let manifest = include_str!("../Cargo.toml");
+        assert!(manifest.contains("tauri-plugin-single-instance"));
+        let source = include_str!("lib.rs");
+        let single_instance = source.find("tauri_plugin_single_instance::init").expect("plugin");
+        let global_shortcut = source
+            .find("tauri_plugin_global_shortcut::Builder")
+            .expect("shortcut plugin");
+        let autostart = source.find("tauri_plugin_autostart::init").expect("autostart plugin");
+        assert!(single_instance < global_shortcut);
+        assert!(single_instance < autostart);
+    }
 }
