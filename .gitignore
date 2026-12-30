@@ -1,0 +1,63 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+dist-ssr/
+*.tsbuildinfo
+.vite/
+
+# Rust / Tauri build output and generated files
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Generated installers and binaries
+*.exe
+*.msi
+*.msix
+*.msixbundle
+*.appx
+*.appxbundle
+*.dmg
+*.deb
+*.rpm
+*.AppImage
+*.snap
+
+# Logs and caches
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.eslintcache
+.cache/
+coverage/
+
+# Environment files and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+*.p12
+*.keystore
+*.jks
+.npmrc
+credentials.json
+secrets.json
+
+# Local tool state
+.freebuff/
+*.local
+
+# Editors and operating system files
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+Desktop.ini
