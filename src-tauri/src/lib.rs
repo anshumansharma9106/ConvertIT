@@ -1,14 +1,17 @@
 mod commands;
+mod detection;
 mod logging;
 mod settings;
 mod shortcut;
 mod tray;
 mod window;
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tauri::{Manager, WindowEvent};
 
+use detection::model::DetectionResult;
+use detection::pipeline::DetectionGate;
 use settings::Settings;
 use shortcut::ShortcutInfo;
 
@@ -18,6 +21,8 @@ pub mod events {
     pub const SHORTCUT_TRIGGERED: &str = "shortcut-triggered";
     /// The registered shortcut changed.
     pub const SHORTCUT_CHANGED: &str = "shortcut-changed";
+    /// A file detection from File Explorer finished (success, empty or failed).
+    pub const SELECTION_DETECTED: &str = "selection-detected";
     /// A tray menu item asks the main window to show a section.
     pub const NAVIGATE: &str = "navigate";
 }
@@ -26,6 +31,10 @@ pub mod events {
 pub struct AppState {
     pub settings: Mutex<Settings>,
     pub shortcut: Mutex<ShortcutInfo>,
+    /// Stops a second detection while one is running.
+    pub detection_gate: Arc<DetectionGate>,
+    /// Result of the last detection, or None before the first shortcut press.
+    pub last_detection: Mutex<Option<DetectionResult>>,
 }
 
 /// Update the startup flag from the real Windows state.
@@ -63,6 +72,7 @@ fn try_run() -> Result<(), String> {
             commands::update_shortcut,
             commands::update_settings,
             commands::close_test_window,
+            commands::get_last_detection,
         ])
         .setup(|app| {
             let handle = app.handle().clone();
@@ -95,6 +105,8 @@ fn try_run() -> Result<(), String> {
             app.manage(AppState {
                 settings: Mutex::new(loaded),
                 shortcut: Mutex::new(info),
+                detection_gate: Arc::new(DetectionGate::new()),
+                last_detection: Mutex::new(None),
             });
 
             // 3. Tray icon with its menu.

@@ -1,12 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { AppStatus, NavigateTarget, ShortcutInfo, ShortcutTriggeredPayload } from "../types";
+import type { AppStatus, DetectionResult, NavigateTarget, ShortcutInfo, ShortcutTriggeredPayload } from "../types";
 
 /** Event names. They must match the constants in src-tauri/src/lib.rs. */
 const EVENTS = {
   shortcutTriggered: "shortcut-triggered",
   shortcutChanged: "shortcut-changed",
   navigate: "navigate",
+  selectionDetected: "selection-detected",
 } as const;
 
 export function getStatus(): Promise<AppStatus> {
@@ -26,6 +27,16 @@ export function updateSettings(closeToTray: boolean, launchAtStartup: boolean): 
 /** Close the temporary test window. */
 export function closeTestWindow(): Promise<void> {
   return invoke<void>("close_test_window");
+}
+
+/** Result of the last file detection, or null before the first shortcut press. */
+export function getLastDetection(): Promise<DetectionResult | null> {
+  return invoke<DetectionResult | null>("get_last_detection");
+}
+
+/** Fires when a file detection from File Explorer finishes. */
+export function onSelectionDetected(callback: (result: DetectionResult) => void): Promise<UnlistenFn> {
+  return listen<DetectionResult>(EVENTS.selectionDetected, (event) => callback(event.payload));
 }
 
 /** Fires each time the global shortcut opens the test window. */

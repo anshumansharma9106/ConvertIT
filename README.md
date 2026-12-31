@@ -2,7 +2,7 @@
 
 ConvertIt is an offline-first file utility for Windows 11. It runs in the system tray, listens for a global keyboard shortcut, and opens from any application.
 
-The app is in Phase 1. Phase 1 is the desktop foundation: tray app, global shortcut, test window, settings and startup behaviour. File conversion features do not exist yet.
+The app is in Phase 2. Phase 1 is the desktop foundation: tray app, global shortcut, test window, settings and startup behaviour. Phase 2 adds selected-file detection from Windows File Explorer. File conversion features do not exist yet.
 
 ## Current features (Phase 1)
 
@@ -15,6 +15,21 @@ The app is in Phase 1. Phase 1 is the desktop foundation: tray app, global short
 - Single-instance guard. A second launch shows and focuses the running app.
 - Settings stored locally as JSON.
 - No network calls, no telemetry, no accounts, no uploads.
+
+## Phase 2: Explorer selected-file detection
+
+When File Explorer is the foreground window and you press the shortcut, ConvertIt reads the items that are selected in the active Explorer window and shows them in a temporary **File detection** card on the dashboard and as one short line in the test window.
+
+- Uses Windows Shell COM in Rust (`IShellWindows` enumeration, the active tab's `IFolderView2` view, `IShellItemArray`). No UI automation, no clipboard changes, no key simulation.
+- Detection runs on a worker thread with its own single-threaded COM apartment. Window handles and COM objects never leave Rust.
+- Reads only the Explorer window that was in the foreground at shortcut press time. With another app in front, the result is `noExplorer` and no old selection is shown.
+- Supports single files, multi-selection, folders, Windows 11 tabs (only the active tab is read) and large selections. Selected items without a file path (for example "This PC") are counted as skipped.
+- The active tab is the visible `ShellTabWindowClass` child of the Explorer frame (z-order as fallback). If several tabs exist and the active tab cannot be matched with certainty, the result is `failed` instead of a stale selection from an inactive tab.
+- A worker panic or failure gives a `failed` result; an old successful result is never kept. The dashboard card shows the first 100 items of very large selections and a note with the total.
+- Paths are validated in Rust and read with metadata only. Files are never modified. No network calls.
+- This card is a temporary test interface. The radial menu and conversion operations come in later phases.
+
+See [`docs/PHASE2.md`](docs/PHASE2.md) for the technical design, error table, limits, review fixes and the manual test procedure.
 
 ## Project architecture
 
@@ -40,13 +55,19 @@ The app is in Phase 1. Phase 1 is the desktop foundation: tray app, global short
         ├── settings.rs        Atomic settings file load and save
         ├── window.rs          Main window and test window management
         ├── tray.rs            Tray icon and menu
-        └── logging.rs         Local log file for errors and warnings
+        ├── logging.rs         Local log file for errors and warnings
+        └── detection/         Phase 2 selected-file detection
+            ├── mod.rs         Worker thread, gate, result store, event emit
+            ├── model.rs       Result model, categories, MIME table, path checks
+            ├── pipeline.rs    Foreground target, provider trait, gate logic
+            └── explorer.rs    Windows Shell COM access (Windows only)
 ```
 
 How the parts work together:
 
-- The frontend calls Rust commands through Tauri `invoke`: `get_status`, `update_shortcut`, `update_settings`, `close_test_window`.
-- Rust sends events to the frontend: `shortcut-triggered`, `shortcut-changed`, `navigate`.
+- The frontend calls Rust commands through Tauri `invoke`: `get_status`, `update_shortcut`, `update_settings`, `close_test_window`, `get_last_detection`.
+- Rust sends events to the frontend: `shortcut-triggered`, `shortcut-changed`, `navigate`, `selection-detected`.
+- On each shortcut press, Rust records the foreground window before showing the test window, then reads the Explorer selection on a worker thread and emits `selection-detected`.
 - Shortcut and startup changes are transactions. If saving settings fails, ConvertIt rolls back the change.
 - Settings are written to a temporary file and then renamed over `settings.json`, so a crash does not leave a partial file.
 - Fatal startup errors are written to the log file and shown in a Windows message box.
@@ -153,11 +174,14 @@ Backend tests (Rust):
 - Settings save, load, invalid file fallback and atomic replacement.
 - Settings and Windows startup transaction, including rollback on save failure.
 - Startup flag sync, window close decisions, and config rules (CSP split, prototype freeze, WebView2 mode).
+- Detection model: categories, MIME table, file and folder inspection, missing file, path validation, status cases, duplicate removal, camelCase JSON, Unicode names, UNC paths, very long paths, files without extension.
+- Detection pipeline with a fake provider: other-app foreground, closed window, Shell error, empty selection, single file, mixed files, folder, deleted file, two windows, no fallback, repeated presses, gate release on panic, panicking provider gives `failed`, gate release after a failed attempt.
 
 Frontend tests (Vitest):
 
 - Shortcut capture from keyboard events, including modifier rules, Escape rules, ignored keys and unsupported keys.
 - Accelerator formatting and keycap tokens.
+- Byte size formatting used by the detection card.
 
 Run all checks:
 
@@ -172,11 +196,9 @@ cargo test --lib
 
 ## Roadmap
 
-- **Phase 1 (current):** desktop foundation. Tray app, global shortcut, test window, settings, startup and reliability fixes. Complete.
-- **Phase 2:** planned. File selection and file operations are not implemented yet.
-- **Phase 3:** planned. The radial menu and File Explorer integration replace the test window. Not implemented yet.
-
-Nothing in Phase 2 or later exists in this repository today.
+- **Phase 1:** desktop foundation. Tray app, global shortcut, test window, settings, startup and reliability fixes. Complete.
+- **Phase 2 (current):** Windows Explorer selected-file detection. Implemented, reviewed (Phase 2.1) and tested on Windows 10/11. Conversion operations are not implemented yet.
+- **Phase 3:** planned. The radial menu replaces the test window and the detection card. Not implemented yet.
 
 ## Repository status
 

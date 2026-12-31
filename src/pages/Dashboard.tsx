@@ -1,15 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { AboutCard } from "../components/AboutCard";
+import { DetectionCard } from "../components/DetectionCard";
 import { GeneralSettingsCard } from "../components/GeneralSettingsCard";
 import { Header } from "../components/Header";
 import { ShortcutCard } from "../components/ShortcutCard";
 import { StatusCard } from "../components/StatusCard";
 import { useAppStatus } from "../hooks/useAppStatus";
+import { useFileDetection } from "../hooks/useFileDetection";
 import { onNavigate, onShortcutTriggered } from "../services/tauri";
 
 export default function Dashboard() {
   const { status, setStatus, error: loadError, reload } = useAppStatus();
+  const detection = useFileDetection();
   const [lastTriggered, setLastTriggered] = useState<number | null>(null);
   const [highlightShortcut, setHighlightShortcut] = useState(false);
   const highlightTimer = useRef<number | null>(null);
@@ -33,7 +36,9 @@ export default function Dashboard() {
       .then(keep)
       .catch(() => {});
 
-    onShortcutTriggered(() => setLastTriggered(Date.now()))
+    onShortcutTriggered(() => {
+      if (!disposed) setLastTriggered(Date.now());
+    })
       .then(keep)
       .catch(() => {});
 
@@ -74,6 +79,10 @@ export default function Dashboard() {
         {status ? (
           <main className="grid flex-1 grid-cols-1 items-start gap-5 animate-fade-up lg:grid-cols-5">
             <div className="flex flex-col gap-5 lg:col-span-3">
+              <DetectionCard
+                detection={detection}
+                shortcutDisplay={status.shortcut.display}
+              />
               <ShortcutCard status={status} onStatus={handleStatus} highlight={highlightShortcut} />
               <GeneralSettingsCard status={status} onStatus={handleStatus} />
             </div>
@@ -90,7 +99,7 @@ export default function Dashboard() {
         ) : null}
 
         <footer className="pt-1 pb-1 text-center text-[12px] text-slate-500">
-          ConvertIt · Phase 1 desktop foundation · Runs fully offline
+          ConvertIt · Phase 2 Explorer detection · Runs fully offline
         </footer>
       </div>
     </div>

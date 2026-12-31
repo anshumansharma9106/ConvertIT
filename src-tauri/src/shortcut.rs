@@ -183,6 +183,10 @@ fn on_shortcut_pressed(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEve
         return;
     }
 
+    // Record the foreground window first, before the test window takes focus.
+    // This keeps the Explorer window the user was working in.
+    let foreground = crate::detection::capture_foreground();
+
     if let Err(error) = window::show_test_window(app) {
         logging::error(&format!("could not open the test window: {error}"));
     }
@@ -195,6 +199,11 @@ fn on_shortcut_pressed(app: &AppHandle, _shortcut: &Shortcut, event: ShortcutEve
         .unwrap_or_default();
     if let Err(error) = app.emit(events::SHORTCUT_TRIGGERED, ShortcutTriggered { display }) {
         logging::warn(&format!("could not send the shortcut-triggered event: {error}"));
+    }
+
+    // Read the Explorer selection on a worker thread, not on the UI thread.
+    if !crate::detection::start_detection(app, foreground) {
+        logging::warn("a detection is already running; the shortcut press was ignored");
     }
 }
 

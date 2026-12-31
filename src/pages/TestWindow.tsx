@@ -4,7 +4,19 @@ import { Keycaps } from "../components/Keycaps";
 import { Logo } from "../components/Logo";
 import { closeTestWindow, getStatus, onShortcutChanged } from "../services/tauri";
 import { toMessage } from "../services/errors";
-import type { ShortcutInfo } from "../types";
+import { useFileDetection } from "../hooks/useFileDetection";
+import type { DetectionResult, ShortcutInfo } from "../types";
+
+/** One short line about the last detection, for the small test window. */
+function detectionLine(result: DetectionResult | null): string {
+  if (!result) return "Waiting for file detection…";
+  if (result.status === "success") {
+    const names = result.files.slice(0, 3).map((file) => file.name).join(", ");
+    const extra = result.files.length > 3 ? ` +${result.files.length - 3} more` : "";
+    return `${result.itemCount} ${result.itemCount === 1 ? "item" : "items"}: ${names}${extra}`;
+  }
+  return result.message;
+}
 
 /**
  * Temporary test window, opened by the global shortcut.
@@ -13,6 +25,8 @@ import type { ShortcutInfo } from "../types";
 export default function TestWindow() {
   const [shortcut, setShortcut] = useState<ShortcutInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const detection = useFileDetection();
+  const detectionText = detectionLine(detection);
 
   const close = useCallback(() => {
     closeTestWindow().catch((cause: unknown) => setError(toMessage(cause)));
@@ -30,7 +44,9 @@ export default function TestWindow() {
         if (!disposed) setError(toMessage(cause));
       });
 
-    onShortcutChanged((info) => setShortcut(info))
+    onShortcutChanged((info) => {
+      if (!disposed) setShortcut(info);
+    })
       .then((stop) => {
         if (disposed) stop();
         else unlisten = stop;
@@ -66,6 +82,16 @@ export default function TestWindow() {
           </div>
           <Logo className="h-8 w-8 shrink-0" />
         </div>
+
+        <p
+          className={`min-w-0 truncate text-[12px] ${
+            detection?.status === "success" ? "text-slate-200" : "text-slate-400"
+          }`}
+          title={detectionText}
+          data-testid="detection-summary"
+        >
+          {detectionText}
+        </p>
 
         <div className="flex items-end justify-between gap-4">
           <div className="min-w-0">

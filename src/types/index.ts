@@ -39,3 +39,48 @@ export interface ShortcutTriggeredPayload {
 }
 
 export type NavigateTarget = "settings";
+
+/** Overall outcome of one file detection from File Explorer. */
+export type DetectionStatus = "success" | "emptySelection" | "partialFailure" | "failed" | "noExplorer";
+
+/** Broad file group reported by the Rust backend. */
+export type FileCategory =
+  | "image"
+  | "pdf"
+  | "document"
+  | "spreadsheet"
+  | "presentation"
+  | "video"
+  | "audio"
+  | "archive"
+  | "text"
+  | "code"
+  | "executable"
+  | "folder"
+  | "other";
+
+/** One selected item from File Explorer. */
+export interface SelectedFile {
+  /** Full path on disk. */
+  path: string;
+  name: string;
+  extension: string | null;
+  sizeBytes: number | null;
+  category: FileCategory;
+  mimeType: string | null;
+  isDirectory: boolean;
+  available: boolean;
+  problem: string | null;
+}
+
+/** Structured result of one detection request from the Rust backend. */
+export interface DetectionResult {
+  status: DetectionStatus;
+  itemCount: number;
+  availableCount: number;
+  unavailableCount: number;
+  skippedCount: number;
+  files: SelectedFile[];
+  message: string;
+  error: string | null;
+}

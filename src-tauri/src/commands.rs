@@ -2,6 +2,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt;
 
+use crate::detection::DetectionResult;
 use crate::events;
 use crate::logging;
 use crate::settings::{self, Settings};
@@ -212,6 +213,14 @@ pub fn update_settings(
     drop(settings_guard);
 
     build_status(&app)
+}
+
+/// Result of the last file detection, or None before the first shortcut press.
+#[tauri::command]
+pub fn get_last_detection(app: AppHandle) -> Result<Option<DetectionResult>, String> {
+    let state = app.state::<AppState>();
+    let last = state.last_detection.lock().map_err(|_| lock_error())?;
+    Ok(last.clone())
 }
 
 /// Close the temporary test window.
